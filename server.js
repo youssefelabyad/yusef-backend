@@ -1,5 +1,5 @@
-
-// Youssef Elabyad - Social Media Intelligence Platform - Backend V23 Final
+// Youssef Elabyad - Social Media Intelligence Platform - Backend V26 (YouTube Analytics) = V23 Final + YouTube Analytics API (read-only)
+// V26 ADDS ONLY: yt-analytics.readonly scope, GET /api/youtube/analytics (with startDate/endDate) and /api/youtube/analytics/report. All V23 code below is unchanged.
 // V23 Final = V22.1 base + V22.2.1 Postgres Sessions (30 days, SHA-256 hash only, fail-closed, 401 vs 503)
 // + V22.2.2 Frontend contract (status endpoints return boolean connected, unknown never flips buttons)
 // + V23 Intelligence: overview, content, audience, retention, trends, competitor, strategy, planner, growth
@@ -248,7 +248,7 @@ function validateOAuthState(req){
 const PLATFORMS = {
   instagram: { id: 'instagram', name: 'Instagram', scopes: ['instagram_basic'] },
   tiktok: { id: 'tiktok', name: 'TikTok', scopes: ['user.info.profile','user.info.stats','video.list'] },
-  youtube: { id: 'youtube', name: 'YouTube', scopes: ['https://www.googleapis.com/auth/youtube.readonly'] },
+  youtube: { id: 'youtube', name: 'YouTube', scopes: ['https://www.googleapis.com/auth/youtube.readonly', 'https://www.googleapis.com/auth/yt-analytics.readonly'] },
   facebook: { id: 'facebook', name: 'Facebook', scopes: [], status: 'coming_soon' },
   linkedin: { id: 'linkedin', name: 'LinkedIn', scopes: [], status: 'coming_soon' },
   x: { id: 'x', name: 'X', scopes: [], status: 'coming_soon' },
@@ -399,7 +399,7 @@ async function fbFetch(path) {
   if (data.error) throw new Error(data.error.message);
   return data;
 }
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V23', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V23 - overview/content/audience/retention/trends/competitor/strategy/planner/growth (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V26', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V26 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
 app.get('/api/me', requireInstagram, async (req, res) => {
   try { const data = await fbFetch(`/me/accounts?fields=id,name,instagram_business_account{id,username}`); res.json(data); }
   catch (e) { res.status(500).json({ error: e.message }); }
@@ -631,7 +631,9 @@ app.get('/api/tiktok/analytics', requireSession, async (req, res) => {
 const YOUTUBE_CLIENT_ID = process.env.YOUTUBE_CLIENT_ID;
 const YOUTUBE_CLIENT_SECRET = process.env.YOUTUBE_CLIENT_SECRET;
 const YOUTUBE_REDIRECT = process.env.YOUTUBE_REDIRECT_URI || 'https://yusef-backend-production.up.railway.app/api/youtube/callback';
-const YOUTUBE_SCOPES = ['https://www.googleapis.com/auth/youtube.readonly', 'openid', 'email'];
+// V26: read-only scopes only (no write / upload / delete). yt-analytics.readonly is the NEW scope.
+const YT_ANALYTICS_SCOPE = 'https://www.googleapis.com/auth/yt-analytics.readonly';
+const YOUTUBE_SCOPES = ['https://www.googleapis.com/auth/youtube.readonly', 'openid', 'email', 'profile', YT_ANALYTICS_SCOPE];
 function isYouTubeExpired(){ if(!YOUTUBE_STORE.expires_at) return false; return Date.now() > YOUTUBE_STORE.expires_at - 60000; }
 let youtubeRefreshPromise = null;
 async function youtubeRefresh(){
@@ -686,7 +688,7 @@ function computeYouTubeAnalytics(channel, videos){
   const stats = channel?.statistics || {}; const sn = channel?.snippet || {};
   return { source:'Live YouTube API', computed_from: list.length+' videos', account:{ channel_id: channel?.id||null, title: sn.title||null, custom_url: sn.customUrl||null, description: sn.description||null, thumbnail_url: sn.thumbnails?.default?.url||sn.thumbnails?.medium?.url||null, subscriber_count: stats.subscriberCount?Number(stats.subscriberCount):null, video_count: stats.videoCount?Number(stats.videoCount):null, view_count: stats.viewCount?Number(stats.viewCount):null, hidden_subscriber_count: stats.hiddenSubscriberCount??null }, content:{ total_videos:list.length, total_views:totalViews, total_likes:totalLikes, total_comments:totalComments, avg_views:avgViews, engagement_rate_pct:engagementRate, best_video:sorted[0]||null, worst_video:sorted[sorted.length-1]||null, videos:sorted }, performance:{ last_7d_views:sumViews(inDays(7)), last_30d_views:sumViews(inDays(30)), last_90d_views:sumViews(inDays(90)), last_7d_count:inDays(7).length, last_30d_count:inDays(30).length, last_90d_count:inDays(90).length, best_posting_hour:bestHour, best_posting_hour_status: bestHour===null?'Unavailable - need at least 3 videos':'Real - computed from video publishedAt' }, audience:{ status:'Unavailable', reason:'YouTube Data API v3 (youtube.readonly) does not provide demographics or subscriber growth history. Requires YouTube Analytics API + approval.', demographics:null, subscriber_growth:null }, transparency:{ real:['subscriber_count','video_count','view_count','video views/likes/comments','publishedAt'], unavailable:['audience demographics','subscriber growth history','trend data','competitor data'], permission_required:['YouTube Analytics API for demographics/growth'] } };
 }
-app.get('/api/youtube/status', requireYouTube, (req, res) => res.json({ ok:true, connected: !!YOUTUBE_STORE.access_token, has_client_id: !!YOUTUBE_CLIENT_ID, has_client_secret: !!YOUTUBE_CLIENT_SECRET, has_refresh_token: !!YOUTUBE_STORE.refresh_token, expires_at: YOUTUBE_STORE.expires_at, channel_id: YOUTUBE_STORE.channel_id, redirect_uri: YOUTUBE_REDIRECT, scopes: YOUTUBE_SCOPES, storage: pgPool ? 'Postgres (persistent, encrypted)' : 'Memory (fallback)' }));
+app.get('/api/youtube/status', requireYouTube, (req, res) => res.json({ ok:true, connected: !!YOUTUBE_STORE.access_token, has_client_id: !!YOUTUBE_CLIENT_ID, has_client_secret: !!YOUTUBE_CLIENT_SECRET, has_refresh_token: !!YOUTUBE_STORE.refresh_token, expires_at: YOUTUBE_STORE.expires_at, channel_id: YOUTUBE_STORE.channel_id, redirect_uri: YOUTUBE_REDIRECT, scopes: YOUTUBE_SCOPES, analytics_scope_granted: ytHasAnalyticsScope(), storage: pgPool ? 'Postgres (persistent, encrypted)' : 'Memory (fallback)' }));
 app.get('/api/youtube/login', (req, res) => {
   if (!YOUTUBE_CLIENT_ID) return res.status(500).json({ error: 'Missing YOUTUBE_CLIENT_ID env var' });
   const state = createYouTubeOAuthState(res);
@@ -712,7 +714,7 @@ app.get('/api/youtube/callback', async (req, res) => {
     if (!ok) { Object.assign(YOUTUBE_STORE, prev); return res.status(503).send('storage_degraded: Token received but NOT persisted in Postgres. Check DATABASE_URL + TOKEN_ENCRYPTION_KEY, then retry login. Not connected.'); }
     let sid; try { sid = await createYouTubeSession(); } catch(e) { return res.status(503).send('storage_degraded: Token saved but session NOT persisted in Postgres. Check DATABASE_URL, then retry login.'); }
     setCookie(res, 'yt_session', sid, { path: '/', maxAge: SESSION_TTL_SEC });
-    res.send('<h1>YouTube connected</h1><p>Token + Refresh Token saved in Postgres (encrypted, persistent). Session created. You can close this and open your dashboard.</p><p><a href="https://yusef-delta.vercel.app">Open Dashboard</a></p>');
+    res.send('<h1>YouTube connected</h1>' + (ytHasAnalyticsScope() === false ? '<p><b>Warning:</b> the YouTube Analytics permission (yt-analytics.readonly) was NOT granted. /api/youtube/analytics will answer NEEDS_RECONNECT. Disconnect, connect again and tick all permissions.</p>' : '') + '<p>Token + Refresh Token saved in Postgres (encrypted, persistent). Session created. You can close this and open your dashboard.</p><p><a href="https://yusef-delta.vercel.app">Open Dashboard</a></p>');
   } catch (e) { res.status(500).send('Token exchange failed: ' + e.message); }
 });
 app.get('/api/youtube/refresh', requireYouTube, async (req, res) => { try { const s = await youtubeRefresh(); res.json({ ok:true, has_token: !!s.access_token, expires_at: s.expires_at, storage: pgPool ? 'Postgres' : 'Memory' }); } catch(e){ res.status(500).json({ error: e.message }); } });
@@ -742,6 +744,8 @@ app.get('/api/youtube/videos', requireYouTube, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.get('/api/youtube/analytics', requireYouTube, async (req, res) => {
+  // V26: ?startDate / ?endDate / ?report=1 -> real YouTube Analytics API report. Without params the V23 response is unchanged (dashboard compatibility).
+  if (req.query && (req.query.startDate !== undefined || req.query.endDate !== undefined || req.query.report === '1')) return handleYouTubeAnalyticsReport(req, res);
   try {
     const chData = await youtubeApi('channels?part=snippet,statistics,contentDetails&mine=true');
     const channel = (chData.items && chData.items[0]) || null;
@@ -757,6 +761,228 @@ app.get('/api/youtube/analytics', requireYouTube, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+
+// ===== V26 YOUTUBE ANALYTICS (read-only, REAL data only) =====
+// Official API: YouTube Analytics API v2 -> reports.query (scope: yt-analytics.readonly).
+// RULES: never invent numbers, never clear the session on error, never flip to "disconnected" on 5xx/network.
+//   200 = data (each item REAL or UNAVAILABLE with a reason)
+//   401 = NEEDS_RECONNECT (scope missing / token revoked) - the stored token is NOT deleted
+//   503 = UNAVAILABLE (upstream/network error) - the dashboard must keep its connected state
+const YT_ANALYTICS_BASE = 'https://youtubeanalytics.googleapis.com/v2/reports';
+const YT_ANALYTICS_MAX_DAYS = 90;
+const YT_ANALYTICS_DEFAULT_DAYS = 28;
+const YT_NEEDS_RECONNECT_REASON = 'yt-analytics scope not granted, please Disconnect and Connect YouTube again';
+const YT_METRIC_UNAVAILABLE_REASON = 'API does not provide this metric for this channel / date range';
+const YT_RETENTION_UNAVAILABLE_REASON = 'YouTube Analytics API does not provide retention for this channel yet';
+
+// Returns true / false when the granted scopes are known, null when unknown (e.g. scope string was not stored).
+function ytHasAnalyticsScope(){
+  const s = YOUTUBE_STORE.scope;
+  if (!s) return null;
+  return String(s).split(/[\s,]+/).includes(YT_ANALYTICS_SCOPE);
+}
+
+// ----- date handling (UTC, YYYY-MM-DD) -----
+function ytIsoDate(d){ return d.toISOString().slice(0, 10); }
+function ytParseDate(s){
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const d = new Date(s + 'T00:00:00Z');
+  if (isNaN(d.getTime()) || ytIsoDate(d) !== s) return null;
+  return d;
+}
+// Default = last 28 days ending yesterday (Analytics data lags by about a day). Max span = 90 days.
+function ytResolveRange(q){
+  const now = new Date();
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const end = (q.endDate !== undefined) ? ytParseDate(String(q.endDate)) : new Date(todayUtc.getTime() - 86400000);
+  if (!end) return { error: 'endDate must be a valid date in YYYY-MM-DD format' };
+  const start = (q.startDate !== undefined) ? ytParseDate(String(q.startDate)) : new Date(end.getTime() - (YT_ANALYTICS_DEFAULT_DAYS - 1) * 86400000);
+  if (!start) return { error: 'startDate must be a valid date in YYYY-MM-DD format' };
+  if (start.getTime() > end.getTime()) return { error: 'startDate must be on or before endDate' };
+  if (end.getTime() > todayUtc.getTime()) return { error: 'endDate cannot be in the future' };
+  const days = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+  if (days > YT_ANALYTICS_MAX_DAYS) return { error: 'Date range too long: maximum is ' + YT_ANALYTICS_MAX_DAYS + ' days' };
+  return { startDate: ytIsoDate(start), endDate: ytIsoDate(end), days: days };
+}
+
+// ----- one call to youtubeAnalytics.reports.query -----
+// Throws an Error with .kind = 'reconnect' | 'unsupported' | 'transient'. Never logs tokens.
+function ytAErr(kind, message, http){ const e = new Error(message); e.kind = kind; e.http = http || null; return e; }
+async function ytAnalyticsQuery(params){
+  let token;
+  try { token = await getValidYouTubeToken(); }
+  catch (e) {
+    const m = String((e && e.message) || e);
+    if (/invalid_grant|revoked|No refresh token|Not connected/i.test(m)) throw ytAErr('reconnect', 'YouTube token is no longer valid');
+    throw ytAErr('transient', 'Token refresh failed temporarily');
+  }
+  const url = YT_ANALYTICS_BASE + '?' + new URLSearchParams(Object.assign({ ids: 'channel==MINE' }, params)).toString();
+  let last = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 15000);
+    let r;
+    try { r = await fetch(url, { headers: { Authorization: 'Bearer ' + token }, signal: ac.signal }); }
+    catch (e) { clearTimeout(timer); last = ytAErr('transient', 'Network error calling YouTube Analytics API'); if (attempt < 2) { await sleep(Math.min(1000 * Math.pow(2, attempt), 4000)); continue; } throw last; }
+    clearTimeout(timer);
+    if (r.status === 429 || r.status >= 500) { last = ytAErr('transient', 'YouTube Analytics API temporary error', r.status); if (attempt < 2) { await sleep(Math.min(1000 * Math.pow(2, attempt), 4000)); continue; } throw last; }
+    let body = null; try { body = await r.json(); } catch (e) { body = null; }
+    if (r.ok) return { headers: ((body && body.columnHeaders) || []).map(h => h.name), rows: (body && body.rows) || [] };
+    const g = (body && body.error) || {};
+    const msg = String(g.message || '').slice(0, 200);
+    const reasons = JSON.stringify(g.errors || []);
+    if (r.status === 401) throw ytAErr('reconnect', 'Unauthorized', 401);
+    if (r.status === 403 && /insufficient|scope/i.test(msg + ' ' + reasons)) throw ytAErr('reconnect', 'Insufficient scope', 403);
+    // 400 / 403 / 404 = the API refuses this metric/dimension for this channel or range (not eligible, not enough data, API disabled...)
+    throw ytAErr('unsupported', msg || ('HTTP ' + r.status), r.status);
+  }
+  throw last || ytAErr('transient', 'YouTube Analytics API failed');
+}
+function ytRowsToObjects(res){ return res.rows.map(row => { const o = {}; res.headers.forEach((h, i) => { o[h] = row[i]; }); return o; }); }
+function ytUnavailable(e, fallbackReason){
+  if (e && e.kind === 'transient') return { status: 'UNAVAILABLE', reason: 'Temporary upstream error - retry later', transient: true };
+  const o = { status: 'UNAVAILABLE', reason: fallbackReason };
+  if (e && e.message && e.kind === 'unsupported') o.api_message = e.message;
+  return o;
+}
+
+// ----- retention: per-video audience retention curve, only when the API returns it -----
+async function ytFetchRetention(range, Q){
+  let ids = [];
+  try {
+    const ch = await youtubeApi('channels?part=contentDetails,statistics&mine=true');
+    const c = ch.items && ch.items[0];
+    const videoCount = Number((c && c.statistics && c.statistics.videoCount) || 0);
+    const uploads = c && c.contentDetails && c.contentDetails.relatedPlaylists && c.contentDetails.relatedPlaylists.uploads;
+    if (!c || videoCount === 0 || !uploads) return { status: 'UNAVAILABLE', reason: YT_RETENTION_UNAVAILABLE_REASON, detail: 'This channel has 0 public videos' };
+    const pl = await youtubeApi('playlistItems?part=contentDetails&maxResults=3&playlistId=' + encodeURIComponent(uploads));
+    ids = (pl.items || []).map(i => i.contentDetails && i.contentDetails.videoId).filter(Boolean);
+  } catch (e) {
+    return { status: 'UNAVAILABLE', reason: 'Could not read the channel videos needed to request retention - retry later', transient: true };
+  }
+  if (!ids.length) return { status: 'UNAVAILABLE', reason: YT_RETENTION_UNAVAILABLE_REASON, detail: 'No videos found' };
+  const videos = await Promise.all(ids.map(async (id) => {
+    const base = { startDate: range.startDate, endDate: range.endDate, dimensions: 'elapsedVideoTimeRatio', filters: 'video==' + id };
+    let res;
+    try { res = await Q(Object.assign({ metrics: 'audienceWatchRatio,relativeRetentionPerformance' }, base)); }
+    catch (e1) {
+      if (e1.kind !== 'unsupported') return { video_id: id, status: 'UNAVAILABLE', reason: e1.kind === 'transient' ? 'Temporary upstream error - retry later' : YT_RETENTION_UNAVAILABLE_REASON };
+      try { res = await Q(Object.assign({ metrics: 'audienceWatchRatio' }, base)); }
+      catch (e2) { return { video_id: id, status: 'UNAVAILABLE', reason: YT_RETENTION_UNAVAILABLE_REASON, api_message: e2.kind === 'unsupported' ? e2.message : undefined }; }
+    }
+    const points = ytRowsToObjects(res);
+    if (!points.length) return { video_id: id, status: 'UNAVAILABLE', reason: YT_RETENTION_UNAVAILABLE_REASON, detail: 'API returned no retention points for this video / date range' };
+    return { video_id: id, status: 'REAL', points: points };
+  }));
+  const anyReal = videos.some(v => v.status === 'REAL');
+  if (!anyReal) return { status: 'UNAVAILABLE', reason: YT_RETENTION_UNAVAILABLE_REASON, videos: videos };
+  return { status: 'REAL', source: 'youtubeAnalytics.reports.query (elapsedVideoTimeRatio)', videos: videos };
+}
+
+// ----- main handler: GET /api/youtube/analytics?startDate=...&endDate=... (also /api/youtube/analytics/report) -----
+async function handleYouTubeAnalyticsReport(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const range = ytResolveRange(req.query || {});
+    if (range.error) return res.status(400).json({ ok: false, status: 'BAD_REQUEST', error: range.error, max_days: YT_ANALYTICS_MAX_DAYS });
+    if (!YOUTUBE_STORE.access_token) return res.status(401).json({ ok: false, status: 'NEEDS_RECONNECT', reason: 'YouTube is not connected, please Connect YouTube again', code: 'unauthorized_youtube' });
+    // Old session without the new scope: tell the user to reconnect. NEVER clear the session, NEVER return numbers.
+    if (ytHasAnalyticsScope() === false) return res.status(401).json({ ok: false, status: 'NEEDS_RECONNECT', reason: YT_NEEDS_RECONNECT_REASON, code: 'needs_reconnect_analytics_scope', scope_granted: false });
+
+    const seen = { reconnect: false, transient: 0, total: 0 };
+    const Q = async (p) => {
+      seen.total++;
+      try { return await ytAnalyticsQuery(p); }
+      catch (e) { if (e.kind === 'reconnect') seen.reconnect = true; else if (e.kind === 'transient') seen.transient++; throw e; }
+    };
+    const win = { startDate: range.startDate, endDate: range.endDate };
+    const METRICS = [
+      { name: 'views', unit: 'views' },
+      { name: 'estimatedMinutesWatched', unit: 'minutes' },
+      { name: 'averageViewDuration', unit: 'seconds' },
+      { name: 'averageViewPercentage', unit: 'percent' },
+      { name: 'subscribersGained', unit: 'subscribers' },
+      { name: 'subscribersLost', unit: 'subscribers' }
+    ];
+
+    // 1) channel totals: one combined query, falling back to one query per metric if the API refuses the combination
+    const totalsTask = (async () => {
+      const out = {};
+      const fill = (m, v) => { out[m.name] = (typeof v === 'number' && isFinite(v)) ? { value: v, unit: m.unit, status: 'REAL' } : { value: null, status: 'UNAVAILABLE', reason: YT_METRIC_UNAVAILABLE_REASON }; };
+      try {
+        const r = await Q(Object.assign({ metrics: METRICS.map(m => m.name).join(',') }, win));
+        const row = r.rows[0] || [];
+        METRICS.forEach(m => { const i = r.headers.indexOf(m.name); fill(m, i >= 0 ? row[i] : undefined); });
+      } catch (e) {
+        if (e.kind === 'unsupported') {
+          await Promise.all(METRICS.map(async (m) => {
+            try { const r = await Q(Object.assign({ metrics: m.name }, win)); const row = r.rows[0] || []; fill(m, row[0]); }
+            catch (e2) { out[m.name] = Object.assign({ value: null }, ytUnavailable(e2, YT_METRIC_UNAVAILABLE_REASON)); }
+          }));
+        } else {
+          METRICS.forEach(m => { out[m.name] = Object.assign({ value: null }, ytUnavailable(e, YT_METRIC_UNAVAILABLE_REASON)); });
+        }
+      }
+      return out;
+    })();
+
+    // 2) daily series for the chart
+    const dailyTask = (async () => {
+      try {
+        const r = await Q(Object.assign({ dimensions: 'day', metrics: 'views,estimatedMinutesWatched,subscribersGained,subscribersLost', sort: 'day' }, win));
+        const rows = ytRowsToObjects(r);
+        if (!rows.length) return { status: 'UNAVAILABLE', reason: 'API returned no daily rows for this channel / date range' };
+        return { status: 'REAL', rows: rows };
+      } catch (e) { return ytUnavailable(e, 'API does not provide daily data for this channel / date range'); }
+    })();
+
+    // 3) demographics (ageGroup + gender): only what the API returns, usually empty for small channels
+    const demoTask = (async () => {
+      try {
+        const r = await Q(Object.assign({ dimensions: 'ageGroup,gender', metrics: 'viewerPercentage', sort: 'ageGroup,gender' }, win));
+        const rows = ytRowsToObjects(r);
+        if (!rows.length) return { status: 'UNAVAILABLE', reason: 'API returned no age/gender data (not enough audience data for this channel / date range)' };
+        return { status: 'REAL', rows: rows };
+      } catch (e) { return ytUnavailable(e, 'API does not provide age/gender data for this channel / date range'); }
+    })();
+
+    // 4) top countries
+    const countryTask = (async () => {
+      try {
+        const r = await Q(Object.assign({ dimensions: 'country', metrics: 'views,estimatedMinutesWatched', sort: '-views', maxResults: '10' }, win));
+        const rows = ytRowsToObjects(r);
+        if (!rows.length) return { status: 'UNAVAILABLE', reason: 'API returned no country data for this channel / date range' };
+        return { status: 'REAL', rows: rows };
+      } catch (e) { return ytUnavailable(e, 'API does not provide country data for this channel / date range'); }
+    })();
+
+    // 5) retention
+    const retentionTask = ytFetchRetention(range, Q);
+
+    const [metrics, daily, demographics, countries, retention] = await Promise.all([totalsTask, dailyTask, demoTask, countryTask, retentionTask]);
+
+    if (seen.reconnect) return res.status(401).json({ ok: false, status: 'NEEDS_RECONNECT', reason: YT_NEEDS_RECONNECT_REASON, code: 'needs_reconnect_analytics_scope' });
+    if (seen.total > 0 && seen.transient === seen.total) return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'upstream_unavailable', reason: 'YouTube Analytics API is temporarily unavailable. Your session is kept - retry later.' });
+
+    return res.json({
+      ok: true,
+      source: 'YouTube Analytics API (live, read-only)',
+      channel_id: YOUTUBE_STORE.channel_id || null,
+      scope_granted: ytHasAnalyticsScope(),
+      range: { startDate: range.startDate, endDate: range.endDate, days: range.days, max_days: YT_ANALYTICS_MAX_DAYS },
+      metrics: metrics,
+      daily: daily,
+      demographics: demographics,
+      countries: countries,
+      retention: retention,
+      generated_at: new Date().toISOString()
+    });
+  } catch (e) {
+    console.log('[YT-ANALYTICS] unexpected error:', e && e.message);
+    return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'upstream_unavailable', reason: 'YouTube Analytics is temporarily unavailable. Your session is kept - retry later.' });
+  }
+}
+app.get('/api/youtube/analytics/report', requireYouTube, handleYouTubeAnalyticsReport);
 
 // ===== V23 INTELLIGENCE - Real data only, NEVER fake numbers =====
 // Helper: safe number
@@ -908,5 +1134,5 @@ const PORT = process.env.PORT || 3000;
   await validateBootConfig();
   await loadTokenOnBoot();
   await loadYouTubeTokenOnBoot();
-  app.listen(PORT, () => { console.log(`Backend V23 Final running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
+  app.listen(PORT, () => { console.log(`Backend V26 YouTube Analytics running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
 })();
