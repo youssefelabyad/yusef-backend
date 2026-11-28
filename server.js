@@ -1,5 +1,6 @@
-// Youssef Elabyad - Social Media Intelligence Platform - Backend V27 (Instagram Insights) = V26 (V23 Final + YouTube Analytics) + Instagram Insights (read-only)
-// V27 ADDS ONLY: GET /api/instagram/insights (with startDate/endDate) and /api/instagram/insights/report. All V23 / V26 code is unchanged.
+// Youssef Elabyad - Social Media Intelligence Platform - Backend V28 (Impressions Fix) = V27 (V26 + Instagram Insights) with ONE fix: 'impressions' is no longer requested from the Instagram Graph API
+// V28 CHANGES ONLY: the Instagram 'impressions' metric is never requested (Instagram rejects it with error 100) and is always returned as UNAVAILABLE. Everything else is identical to V27.
+// V27 ADDED: GET /api/instagram/insights (with startDate/endDate) and /api/instagram/insights/report. All V23 / V26 code is unchanged.
 // V26 ADDS ONLY: yt-analytics.readonly scope, GET /api/youtube/analytics (with startDate/endDate) and /api/youtube/analytics/report. All V23 code below is unchanged.
 // V23 Final = V22.1 base + V22.2.1 Postgres Sessions (30 days, SHA-256 hash only, fail-closed, 401 vs 503)
 // + V22.2.2 Frontend contract (status endpoints return boolean connected, unknown never flips buttons)
@@ -400,7 +401,7 @@ async function fbFetch(path) {
   if (data.error) throw new Error(data.error.message);
   return data;
 }
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V27', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V27 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V28', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V28 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
 app.get('/api/me', requireInstagram, async (req, res) => {
   try { const data = await fbFetch(`/me/accounts?fields=id,name,instagram_business_account{id,username}`); res.json(data); }
   catch (e) { res.status(500).json({ error: e.message }); }
@@ -1070,14 +1071,20 @@ function igUnavailable(e, fallbackReason){
 function igDayFromEndTime(endTime){ const t = Date.parse(endTime); return isNaN(t) ? null : ytIsoDate(new Date(t - 12 * 3600 * 1000)); }
 
 // ----- metric definitions (units) -----
+// V28: 'impressions' is NOT in this list on purpose: Instagram rejects it (error 100: metric must be one of reach, follower_count, website_clicks,
+// profile_views, online_followers, accounts_engaged, total_interactions, likes). It is never requested; see IG_IMPRESSIONS_UNAVAILABLE below.
 const IG_METRICS = [
   { name: 'reach', unit: 'accounts', additive: false },            // unique accounts -> only valid in one query (<= 30 days)
-  { name: 'impressions', unit: 'impressions', additive: true },     // deprecated by Meta in newer API versions -> UNAVAILABLE with Instagram's own message if refused
   { name: 'views', unit: 'views', additive: true },
   { name: 'profile_views', unit: 'views', additive: true },
   { name: 'accounts_engaged', unit: 'accounts', additive: false },  // unique accounts
   { name: 'total_interactions', unit: 'interactions', additive: true }
 ];
+
+// V28: fixed answer for 'impressions'. The field is kept in the response for frontend compatibility, but it is ALWAYS UNAVAILABLE:
+// no Instagram API call is made for it, no value is invented, and no other metric is substituted for it.
+const IG_IMPRESSIONS_UNAVAILABLE = { value: null, unit: 'impressions', status: 'UNAVAILABLE', reason: 'Metric not supported by Instagram Graph API for this account type' };
+const IG_METRIC_ORDER = ['reach', 'impressions', 'views', 'profile_views', 'accounts_engaged', 'total_interactions']; // same key order as V27
 
 // Total for one metric over the range: additive counts are the sum of the 30-day windows; unique-account metrics only when the range is one window.
 async function igMetricTotal(spec, range, chunks, Q){
@@ -1211,6 +1218,8 @@ async function handleInstagramInsightsReport(req, res){
     })();
     const totalsTask = (async () => {
       const out = {};
+      // V28: pre-fill in the V27 key order; 'impressions' gets its fixed UNAVAILABLE answer and is never sent to Instagram.
+      IG_METRIC_ORDER.forEach(n => { out[n] = (n === 'impressions') ? Object.assign({}, IG_IMPRESSIONS_UNAVAILABLE) : null; });
       await Promise.all(IG_METRICS.map(async (m) => { out[m.name] = await igMetricTotal(m, range, chunks, Q); }));
       return out;
     })();
@@ -1419,5 +1428,5 @@ const PORT = process.env.PORT || 3000;
   await validateBootConfig();
   await loadTokenOnBoot();
   await loadYouTubeTokenOnBoot();
-  app.listen(PORT, () => { console.log(`Backend V27 Instagram Insights running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
+  app.listen(PORT, () => { console.log(`Backend V28 Instagram Insights running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
 })();
