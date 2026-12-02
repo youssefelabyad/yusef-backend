@@ -1,4 +1,6 @@
-// Youssef Elabyad - Social Media Intelligence Platform - Backend V28 (Impressions Fix) = V27 (V26 + Instagram Insights) with ONE fix: 'impressions' is no longer requested from the Instagram Graph API
+// Youssef Elabyad - Social Media Intelligence Platform - Backend V29 (Content Plan) = V28 (Impressions Fix) + Instagram Content Plan built only from real data
+// V29 ADDS ONLY: GET /api/instagram/content-plan and /api/instagram/content-plan/report. All V28 / V27 / V26 / V23 code below is unchanged.
+// Previous: V28 (Impressions Fix) = V27 (V26 + Instagram Insights) with ONE fix: 'impressions' is no longer requested from the Instagram Graph API
 // V28 CHANGES ONLY: the Instagram 'impressions' metric is never requested (Instagram rejects it with error 100) and is always returned as UNAVAILABLE. Everything else is identical to V27.
 // V27 ADDED: GET /api/instagram/insights (with startDate/endDate) and /api/instagram/insights/report. All V23 / V26 code is unchanged.
 // V26 ADDS ONLY: yt-analytics.readonly scope, GET /api/youtube/analytics (with startDate/endDate) and /api/youtube/analytics/report. All V23 code below is unchanged.
@@ -401,7 +403,7 @@ async function fbFetch(path) {
   if (data.error) throw new Error(data.error.message);
   return data;
 }
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V28', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V28 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V29', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V29 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights + instagram-content-plan (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
 app.get('/api/me', requireInstagram, async (req, res) => {
   try { const data = await fbFetch(`/me/accounts?fields=id,name,instagram_business_account{id,username}`); res.json(data); }
   catch (e) { res.status(500).json({ error: e.message }); }
@@ -1278,6 +1280,224 @@ app.get('/api/instagram/insights', requireInstagram, async (req, res) => {
 // Always the new report (defaults to the last 28 days).
 app.get('/api/instagram/insights/report', requireInstagram, handleInstagramInsightsReport);
 
+// ===== V29 INSTAGRAM CONTENT PLAN (derived ONLY from real Instagram Insights data) =====
+// GET /api/instagram/content-plan and GET /api/instagram/content-plan/report (same handler, same session as /api/instagram/insights/report).
+// It reuses the V28 Insights report (handleInstagramInsightsReport, called internally, so its cache, permission check and error handling are reused as they are):
+// top posts by engagement / by reach, metric totals, demographics (age, gender, city, country) and account counts.
+// The ONLY extra read is the same /{ig-user-id}/media call that Insights already uses (same permission, no new endpoint): it supplies the posting
+// timestamps, because the best hour / best weekday are not part of the Insights response.
+// RULES: no number is invented or estimated. Every field is REAL (computed from real data, with its basis) or UNAVAILABLE (with a reason).
+//   200 = data (the plan itself can be status UNAVAILABLE) | 401 = NEEDS_RECONNECT | 503 = UNAVAILABLE (session is never deleted)
+const IG_PLAN_DEFAULT_DAYS = 90;
+const IG_PLAN_MAX_DAYS = 90;
+const IG_PLAN_UNAVAILABLE_REASON = 'Not enough real data to build a content plan';
+const IG_PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+const igPlanCache = new Map(); // key "start|end" -> { t, body }; only successful, complete plans
+const IG_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const IG_TYPE_LABELS = { REELS: 'Reel', IMAGE: 'image post', VIDEO: 'video', CAROUSEL_ALBUM: 'carousel' };
+const IG_GENDER_LABELS = { F: 'female', M: 'male', U: 'not specified' };
+
+// Same validation as Instagram Insights (YYYY-MM-DD, UTC, not in the future, max 90 days). Default = last 90 days ending yesterday.
+function igPlanResolveRange(q){
+  const now = new Date();
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const end = (q.endDate !== undefined) ? ytParseDate(String(q.endDate)) : new Date(todayUtc.getTime() - 86400000);
+  if (!end) return { error: 'endDate must be a valid date in YYYY-MM-DD format' };
+  const start = (q.startDate !== undefined) ? ytParseDate(String(q.startDate)) : new Date(end.getTime() - (IG_PLAN_DEFAULT_DAYS - 1) * 86400000);
+  if (!start) return { error: 'startDate must be a valid date in YYYY-MM-DD format' };
+  if (start.getTime() > end.getTime()) return { error: 'startDate must be on or before endDate' };
+  if (end.getTime() > todayUtc.getTime()) return { error: 'endDate cannot be in the future' };
+  const days = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+  if (days > IG_PLAN_MAX_DAYS) return { error: 'Date range too long: maximum is ' + IG_PLAN_MAX_DAYS + ' days' };
+  return { startDate: ytIsoDate(start), endDate: ytIsoDate(end), days: days };
+}
+
+// Runs the V28 Insights handler internally and captures its status code and body (nothing is sent to the client from here).
+async function igRunInsights(range){
+  const out = { code: 200, body: null };
+  const fake = { set() { return fake; }, status(c) { out.code = c; return fake; }, json(b) { out.body = b; return fake; } };
+  await handleInstagramInsightsReport({ query: { startDate: range.startDate, endDate: range.endDate } }, fake);
+  return out;
+}
+
+// Real posts published inside the range (timestamp, type, caption, engagement = like_count + comments_count, same rule as Insights).
+async function igPlanPosts(range){
+  const d = await igGraph(`/${IG_ID}/media?fields=id,caption,media_type,permalink,timestamp,like_count,comments_count&limit=50`);
+  const startMs = Date.parse(range.startDate + 'T00:00:00Z');
+  const endMs = Date.parse(range.endDate + 'T00:00:00Z') + 86400000;
+  return (d.data || []).filter(p => { const t = Date.parse(p.timestamp); return !isNaN(t) && t >= startMs && t < endMs; })
+    .map(p => ({ id: p.id, timestamp: p.timestamp, media_type: p.media_type || null, caption: p.caption || '',
+      engagement: (typeof p.like_count === 'number' ? p.like_count : 0) + (typeof p.comments_count === 'number' ? p.comments_count : 0) }));
+}
+
+// ----- small pure helpers -----
+const igR1 = (x) => Math.round(x * 10) / 10;
+const igPlural = (n) => (n === 1 ? 'post' : 'posts');
+const igF = (value, extra) => Object.assign({ value: value, status: 'REAL' }, extra || {});
+const igU = (reason) => ({ value: null, status: 'UNAVAILABLE', reason: reason });
+function igCaptionSnippet(c){
+  const line = String(c || '').split('\n').map(s => s.replace(/\s+/g, ' ').trim()).find(s => s.length > 0) || '';
+  return line.slice(0, 90);
+}
+function igTypeLabel(t){ return IG_TYPE_LABELS[t] || String(t || '').toLowerCase(); }
+function igRank(map, numeric){
+  return Object.keys(map).map(k => ({ key: k, n: map[k].n, avg: map[k].e / map[k].n }))
+    .sort((a, b) => (b.avg - a.avg) || (b.n - a.n) || (numeric ? Number(a.key) - Number(b.key) : (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)));
+}
+// Real posting history grouped by UTC hour, UTC weekday and media type (average engagement per group).
+function igPlanTiming(posts){
+  const h = {}, w = {}, t = {};
+  const add = (m, k, e) => { const o = m[k] = m[k] || { n: 0, e: 0 }; o.n++; o.e += e; };
+  posts.forEach(p => { const d = new Date(p.timestamp); if (isNaN(d.getTime())) return; add(h, d.getUTCHours(), p.engagement); add(w, d.getUTCDay(), p.engagement); add(t, p.media_type || 'UNKNOWN', p.engagement); });
+  return {
+    hours: igRank(h, true).map(x => ({ hour: Number(x.key), posts: x.n, avg_engagement: igR1(x.avg) })),
+    weekdays: igRank(w, true).map(x => ({ dow: Number(x.key), weekday: IG_WEEKDAYS[Number(x.key)], posts: x.n, avg_engagement: igR1(x.avg) })),
+    types: igRank(t, false).map(x => ({ media_type: x.key, posts: x.n, avg_engagement: igR1(x.avg) }))
+  };
+}
+// The 7 calendar days after today (UTC), in order.
+function igPlanCalendar(nowMs){
+  const n = new Date(nowMs);
+  const base = Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate());
+  const out = [];
+  for (let i = 1; i <= 7; i++) { const d = new Date(base + i * 86400000); out.push({ date: ytIsoDate(d), weekday: IG_WEEKDAYS[d.getUTCDay()], dow: d.getUTCDay() }); }
+  return out;
+}
+
+// ----- the plan (pure function: Insights body + real posts -> plan) -----
+function igBuildContentPlan(range, ins, posts, postsErr, nowMs){
+  const tp = ins.top_posts || {};
+  const rowsE = (tp.by_engagement && tp.by_engagement.status === 'REAL') ? (tp.by_engagement.rows || []) : [];
+  const rowsR = (tp.by_reach && tp.by_reach.status === 'REAL') ? (tp.by_reach.rows || []) : [];
+  const metrics = ins.metrics || {};
+  const metricsReal = Object.keys(metrics).filter(k => metrics[k] && metrics[k].status === 'REAL');
+  const demo = ins.demographics || {};
+  const top = (d) => (d && d.status === 'REAL' && (d.rows || []).length) ? d.rows[0] : null;
+  const demoTop = { age: top(demo.age), gender: top(demo.gender), city: top(demo.city), country: top(demo.country) };
+
+  let postsInRange = null;
+  if (tp.status === 'REAL' && typeof tp.posts_in_range === 'number') postsInRange = tp.posts_in_range;
+  else if (posts) postsInRange = posts.length;
+  else if (/no posts were published/i.test(tp.reason || '')) postsInRange = 0;
+
+  // 1) is there enough real data at all?
+  const missing = [];
+  if (postsInRange === null || postsInRange < 2) missing.push({ source: 'posts_in_range', detail: postsInRange === null ? 'The number of posts in the range is unknown' : 'Only ' + postsInRange + ' ' + igPlural(postsInRange) + ' in the range (at least 2 are needed)' });
+  if (tp.status !== 'REAL' || !rowsE.length) missing.push({ source: 'top_posts', reason: tp.reason || 'No top posts were returned for this range' });
+  if (!metricsReal.length) missing.push({ source: 'metrics', reason: 'No Instagram metric returned a real value for this range' });
+  const inputs = {
+    timezone: 'UTC', posts_in_range: postsInRange, metrics_with_real_values: metricsReal, account: ins.account || null,
+    demographics_top: { age: demoTop.age, gender: demoTop.gender, city: demoTop.city, country: demoTop.country }
+  };
+  if (missing.length) return { plan: { status: 'UNAVAILABLE', reason: IG_PLAN_UNAVAILABLE_REASON, missing_sources: missing, posts: [] }, inputs: inputs };
+
+  // 2) real timing (hour, weekday, format) from the real posting history
+  const timing = (posts && posts.length) ? igPlanTiming(posts) : null;
+  inputs.posting_history = timing ? { posts: posts.length, hours: timing.hours, weekdays: timing.weekdays, formats: timing.types } : igU(postsErr ? 'Posting history unavailable: ' + postsErr : 'No posting history was returned for this range');
+  const bestH = timing && timing.hours.length ? timing.hours[0] : null;
+  const hourField = bestH ? igF(bestH.hour, { label: String(bestH.hour).padStart(2, '0') + ':00', timezone: 'UTC', basis: { posts: bestH.posts, avg_engagement: bestH.avg_engagement } })
+    : igU(postsErr ? 'Posting history unavailable: ' + postsErr : 'No posting history was returned for this range');
+  const hourPart = bestH ? 'Best hour ' + hourField.label + ' UTC (average ' + bestH.avg_engagement + ' engagement over ' + bestH.posts + ' ' + igPlural(bestH.posts) + ')' : null;
+  const bestType = timing && timing.types.length ? timing.types[0] : null;
+
+  // 3) the three sources, in order of importance
+  const used = new Set(); const slots = [];
+  const A = rowsE[0]; used.add(A.id);
+  slots.push({ kind: 'top_post_by_engagement', row: A, label: 'Top post by engagement', rank: 1 });
+  let B = null;
+  const rB = rowsR.find(x => x.id !== A.id);
+  if (rB) B = { kind: 'top_post_by_reach', row: rB, label: 'Top post by reach' };
+  else { const e2 = rowsE.find(x => !used.has(x.id)); if (e2) B = { kind: 'top_post_by_engagement', row: e2, label: 'Second top post by engagement', rank: 2 }; }
+  if (B) { used.add(B.row.id); slots.push(B); } else slots.push({ kind: 'missing', label: 'Top post by reach', reason: 'No second real top post is available (by reach or by engagement) for this range' });
+  const demoParts = [];
+  if (demoTop.age) demoParts.push({ label: 'Top age group', key: demoTop.age.key, percent: demoTop.age.percent, text: 'age group ' + demoTop.age.key });
+  if (demoTop.gender) demoParts.push({ label: 'Top gender', key: demoTop.gender.key, percent: demoTop.gender.percent, text: 'gender ' + (IG_GENDER_LABELS[String(demoTop.gender.key).toUpperCase()] || demoTop.gender.key) });
+  if (demoTop.city) demoParts.push({ label: 'Top city', key: demoTop.city.key, percent: demoTop.city.percent, text: 'city ' + demoTop.city.key });
+  if (demoTop.country) demoParts.push({ label: 'Top country', key: demoTop.country.key, percent: demoTop.country.percent, text: 'country ' + demoTop.country.key });
+  if (demoParts.length) slots.push({ kind: 'top_demographic', parts: demoParts, label: demoParts[0].label });
+  else { const e3 = rowsE.find(x => !used.has(x.id)); if (e3) { used.add(e3.id); slots.push({ kind: 'top_post_by_engagement', row: e3, label: 'Third top post by engagement', rank: 3 }); } else slots.push({ kind: 'missing', label: 'Top demographic', reason: 'Age, gender, city and country demographics are all UNAVAILABLE, and no third top post exists' }); }
+
+  // 4) days: real weekdays with posting history (best first); otherwise the next calendar days in order (flagged UNAVAILABLE = not data-backed)
+  const cal = igPlanCalendar(nowMs); const usedDates = new Set(); const W = timing ? timing.weekdays : [];
+  const posts3 = slots.map((s, i) => {
+    let day = null; const w = W[i];
+    if (w) { const c = cal.find(x => x.dow === w.dow); if (c && !usedDates.has(c.date)) { usedDates.add(c.date); day = igF(c.weekday, { date: c.date, basis: { posts: w.posts, avg_engagement: w.avg_engagement } }); } }
+    if (!day) { const c = cal.find(x => !usedDates.has(x.date)); usedDates.add(c.date); day = { value: c.weekday, date: c.date, status: 'UNAVAILABLE', reason: 'No weekday with real posting history for this slot; the next free calendar day is shown (not data-backed)' }; }
+    const dayPart = (day.status === 'REAL') ? day.value + ' has real posting history (average ' + day.basis.avg_engagement + ' engagement over ' + day.basis.posts + ' ' + igPlural(day.basis.posts) + ')' : null;
+    const tail = [hourPart, dayPart].filter(Boolean);
+    let type, topic, reason, source;
+    if (s.kind === 'top_post_by_engagement' || s.kind === 'top_post_by_reach') {
+      const r = s.row, snip = igCaptionSnippet(r.caption), mt = r.media_type;
+      type = mt ? igF(mt, { basis: { post_id: r.id } }) : igU('The source post has no media type');
+      const lead = s.kind === 'top_post_by_reach' ? 'Another angle on your top post by reach' : (s.rank === 1 ? 'Follow-up to your top post by engagement' : 'Follow-up to your ' + (s.rank === 2 ? 'second' : 'third') + ' top post by engagement');
+      if (snip) topic = igF(lead + ': "' + snip + '"', { basis: { kind: s.kind, post_id: r.id, caption_snippet: snip, media_type: mt || null } });
+      else if (mt) topic = igF('A new ' + igTypeLabel(mt) + ' in the format of that post (it has no caption)', { basis: { kind: s.kind, post_id: r.id, caption_snippet: null, media_type: mt } });
+      else topic = igU('The source post has no caption and no media type');
+      const head = s.kind === 'top_post_by_reach'
+        ? s.label + ' (' + r.reach + ' accounts reached' + (r.timestamp ? ', ' + String(r.timestamp).slice(0, 10) : '') + ')'
+        : s.label + ' (' + r.engagement + ' interactions' + (r.timestamp ? ', ' + String(r.timestamp).slice(0, 10) : '') + ')';
+      reason = igF([head].concat(tail).join('; '), { sources: [s.label].concat(hourPart ? ['Best hour'] : [], dayPart ? ['Posting-history weekday'] : []) });
+      source = igF({ kind: s.kind, label: s.label, post_id: r.id, permalink: r.permalink || null, also_used: [].concat(hourPart ? ['Best hour'] : [], dayPart ? ['Posting-history weekday'] : []) });
+    } else if (s.kind === 'top_demographic') {
+      topic = igF('A post for your largest follower group (' + s.parts.map(p => p.text).join(', ') + ')', { basis: { kind: 'top_demographic', age: demoTop.age ? demoTop.age.key : null, gender: demoTop.gender ? demoTop.gender.key : null, city: demoTop.city ? demoTop.city.key : null, country: demoTop.country ? demoTop.country.key : null } });
+      type = bestType ? igF(bestType.media_type, { basis: { posts: bestType.posts, avg_engagement: bestType.avg_engagement, note: 'best-performing format in the real posting history' } }) : igU('No posting history to choose a format from');
+      const dh = s.parts.map(p => p.label + ' ' + p.key + (typeof p.percent === 'number' ? ' (' + p.percent + '% of the follower breakdown returned by Instagram)' : '')).concat(bestType ? ['Best format ' + bestType.media_type + ' (average ' + bestType.avg_engagement + ' engagement over ' + bestType.posts + ' ' + igPlural(bestType.posts) + ')'] : []);
+      reason = igF(dh.concat(tail).join('; '), { sources: s.parts.map(p => p.label).concat(bestType ? ['Best format'] : [], hourPart ? ['Best hour'] : [], dayPart ? ['Posting-history weekday'] : []) });
+      source = igF({ kind: 'top_demographic', label: s.parts[0].label, demographics: s.parts.map(p => ({ label: p.label, key: p.key, percent: p.percent })), also_used: [].concat(hourPart ? ['Best hour'] : [], dayPart ? ['Posting-history weekday'] : []) });
+    } else { // no real source for this slot: nothing is invented
+      type = igU(s.reason); topic = igU(s.reason); reason = igU(s.reason); source = igU(s.reason);
+    }
+    return { day: day, hour: hourField, type: type, topic: topic, reason: reason, source: source };
+  });
+  posts3.sort((a, b) => String(a.day.date).localeCompare(String(b.day.date)));
+  posts3.forEach((p, i) => { p.order = i + 1; });
+  const out = { status: 'REAL', timezone: 'UTC', week: { startDate: cal[0].date, endDate: cal[6].date }, posts_count: posts3.length, posts: posts3,
+    note: 'Built only from real Instagram data of ' + range.startDate + ' to ' + range.endDate + '. Fields marked UNAVAILABLE are not data-backed. Nothing is estimated.' };
+  if (postsErr) out.partial = true;
+  return { plan: out, inputs: inputs };
+}
+
+// ----- handler -----
+async function handleInstagramContentPlan(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const range = igPlanResolveRange(req.query || {});
+    if (range.error) return res.status(400).json({ ok: false, status: 'BAD_REQUEST', error: range.error, max_days: IG_PLAN_MAX_DAYS });
+    const cacheKey = range.startDate + '|' + range.endDate;
+    const hit = igPlanCache.get(cacheKey);
+    if (hit && Date.now() - hit.t < IG_PLAN_CACHE_TTL_MS) return res.json(hit.body);
+
+    // Real Insights data (V28 logic, untouched). 401 NEEDS_RECONNECT / 503 UNAVAILABLE / 400 are passed through exactly as Insights returns them.
+    const ins = await igRunInsights(range);
+    if (ins.code !== 200 || !ins.body || !ins.body.ok) return res.status(ins.code !== 200 ? ins.code : 503).json(ins.body || { ok: false, status: 'UNAVAILABLE', code: 'upstream_unavailable', reason: 'Instagram Insights are temporarily unavailable. Your session is kept - retry later.' });
+
+    let posts = null, postsErr = null, transient = false;
+    try { posts = await igPlanPosts(range); }
+    catch (e) {
+      if (e.kind === 'reconnect') return res.status(401).json({ ok: false, status: 'NEEDS_RECONNECT', reason: IG_NEEDS_RECONNECT_REASON, code: 'needs_reconnect_instagram_insights' });
+      transient = (e.kind === 'transient');
+      postsErr = transient ? IG_TRANSIENT_REASON : (e.message || 'Instagram API does not provide the media list for this account');
+    }
+    const built = igBuildContentPlan(range, ins.body, posts, postsErr, Date.now());
+    const body = {
+      ok: true,
+      source: 'Instagram Graph API (live, read-only) - derived only from real Insights data',
+      instagram_id: IG_ID,
+      range: { startDate: range.startDate, endDate: range.endDate, days: range.days, max_days: IG_PLAN_MAX_DAYS },
+      plan: built.plan,
+      inputs: built.inputs,
+      generated_at: new Date().toISOString()
+    };
+    if (!transient) { if (igPlanCache.size >= 20) igPlanCache.delete(igPlanCache.keys().next().value); igPlanCache.set(cacheKey, { t: Date.now(), body: body }); }
+    return res.json(body);
+  } catch (e) {
+    console.log('[IG-CONTENT-PLAN] unexpected error:', e && e.message);
+    return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'upstream_unavailable', reason: 'Instagram content plan is temporarily unavailable. Your session is kept - retry later.' });
+  }
+}
+app.get('/api/instagram/content-plan', requireInstagram, handleInstagramContentPlan);
+app.get('/api/instagram/content-plan/report', requireInstagram, handleInstagramContentPlan);
+
 // ===== V23 INTELLIGENCE - Real data only, NEVER fake numbers =====
 // Helper: safe number
 function v23Num(v, def=0){ const n = Number(v); return Number.isFinite(n) ? n : def; }
@@ -1428,5 +1648,5 @@ const PORT = process.env.PORT || 3000;
   await validateBootConfig();
   await loadTokenOnBoot();
   await loadYouTubeTokenOnBoot();
-  app.listen(PORT, () => { console.log(`Backend V28 Instagram Insights running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
+  app.listen(PORT, () => { console.log(`Backend V29 Instagram Content Plan running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
 })();
