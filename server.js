@@ -1,4 +1,6 @@
-// Youssef Elabyad - Social Media Intelligence Platform - Backend V29 (Content Plan) = V28 (Impressions Fix) + Instagram Content Plan built only from real data
+// Youssef Elabyad - Social Media Intelligence Platform - Backend V30 (Content Plan Save) = V29 (Content Plan) + POST /api/instagram/content-plan/save (Postgres)
+// V30 ADDS ONLY: POST /api/instagram/content-plan/save. All V29 / V28 / V27 / V26 / V23 code below is unchanged.
+// Previous: V29 (Content Plan) = V28 (Impressions Fix) + Instagram Content Plan built only from real data
 // V29 ADDS ONLY: GET /api/instagram/content-plan and /api/instagram/content-plan/report. All V28 / V27 / V26 / V23 code below is unchanged.
 // Previous: V28 (Impressions Fix) = V27 (V26 + Instagram Insights) with ONE fix: 'impressions' is no longer requested from the Instagram Graph API
 // V28 CHANGES ONLY: the Instagram 'impressions' metric is never requested (Instagram rejects it with error 100) and is always returned as UNAVAILABLE. Everything else is identical to V27.
@@ -403,7 +405,7 @@ async function fbFetch(path) {
   if (data.error) throw new Error(data.error.message);
   return data;
 }
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V29', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V29 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights + instagram-content-plan (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V30', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V30 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights + instagram-content-plan + instagram-content-plan-save (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
 app.get('/api/me', requireInstagram, async (req, res) => {
   try { const data = await fbFetch(`/me/accounts?fields=id,name,instagram_business_account{id,username}`); res.json(data); }
   catch (e) { res.status(500).json({ error: e.message }); }
@@ -1498,6 +1500,160 @@ async function handleInstagramContentPlan(req, res){
 app.get('/api/instagram/content-plan', requireInstagram, handleInstagramContentPlan);
 app.get('/api/instagram/content-plan/report', requireInstagram, handleInstagramContentPlan);
 
+// ===== V30 INSTAGRAM CONTENT PLAN SAVE (Postgres) =====
+// POST /api/instagram/content-plan/save saves ONLY the JSON that GET /api/instagram/content-plan returned. It generates nothing and invents nothing:
+// the body is validated field by field (unknown fields are rejected), only plans with status REAL are accepted, and best_hour / best_day / best_type
+// are copied from the real posting history inside that same body (NULL when it is not there).
+//   200 = saved (id + generated_at) | 400 = invalid body, nothing saved | 401 NEEDS_RECONNECT = Instagram not connected
+//   503 UNAVAILABLE = database unavailable (the plan is NOT saved; the session is never deleted and the connected state is never changed)
+// Secrets: the database connection comes from the existing pgPool (process.env.DATABASE_URL). No secret is written in this file or in the table.
+const IG_PLAN_SAVE_MAX_BYTES = 200000;
+const IG_PLAN_SAVE_TOP_KEYS = ['ok', 'source', 'instagram_id', 'range', 'plan', 'inputs', 'generated_at'];
+const IG_PLAN_SAVE_PLAN_KEYS = ['status', 'timezone', 'week', 'posts_count', 'posts', 'note', 'partial'];
+const IG_PLAN_SAVE_POST_KEYS = ['day', 'hour', 'type', 'topic', 'reason', 'source', 'order'];
+const IG_PLAN_SAVE_POST_FIELDS = ['day', 'hour', 'type', 'topic', 'reason', 'source'];
+const IG_PLAN_SAVE_INPUT_KEYS = ['timezone', 'posts_in_range', 'metrics_with_real_values', 'account', 'demographics_top', 'posting_history'];
+let igPlanTablePromise = null;
+
+const igSaveIsObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+const igSaveUnknown = (o, allowed) => Object.keys(o).filter(k => !allowed.includes(k));
+
+// Creates the table on first use (CREATE TABLE IF NOT EXISTS). A failure is not remembered, so the next request retries.
+function igPlanEnsureTable(){
+  if (!igPlanTablePromise) {
+    igPlanTablePromise = (async () => {
+      await pgPool.query(`CREATE TABLE IF NOT EXISTS instagram_content_plans (
+        id BIGSERIAL PRIMARY KEY,
+        generated_at TIMESTAMPTZ NOT NULL,
+        range_start DATE NOT NULL,
+        range_end DATE NOT NULL,
+        best_hour SMALLINT NULL CHECK (best_hour BETWEEN 0 AND 23),
+        best_day TEXT NULL,
+        best_type TEXT NULL,
+        plan_json JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      // the same plan (same generated_at and range) is stored once: saving it again returns the existing row
+      await pgPool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_instagram_content_plans_generated_range ON instagram_content_plans (generated_at, range_start, range_end)`);
+    })().catch((e) => { igPlanTablePromise = null; throw e; });
+  }
+  return igPlanTablePromise;
+}
+
+// Validates the body against the shape GET /api/instagram/content-plan returns. Returns { error } or { clean, meta }.
+function igPlanValidateSaveBody(b){
+  if (!igSaveIsObj(b)) return { error: 'Body must be the JSON object returned by GET /api/instagram/content-plan' };
+  const unk = igSaveUnknown(b, IG_PLAN_SAVE_TOP_KEYS);
+  if (unk.length) return { error: 'Unknown field(s) in the body: ' + unk.join(', ') + '. Only the fields returned by GET /api/instagram/content-plan are accepted' };
+  if (b.ok !== true) return { error: 'Field "ok" must be true: the body must be a successful GET /api/instagram/content-plan response' };
+  if (typeof b.generated_at !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(b.generated_at) || isNaN(Date.parse(b.generated_at))) return { error: 'Field "generated_at" is missing or is not an ISO timestamp' };
+  if (Date.parse(b.generated_at) > Date.now() + 5 * 60 * 1000) return { error: 'Field "generated_at" is in the future' };
+  const rg = b.range;
+  if (!igSaveIsObj(rg)) return { error: 'Field "range" is missing' };
+  const s = ytParseDate(typeof rg.startDate === 'string' ? rg.startDate : ''), e = ytParseDate(typeof rg.endDate === 'string' ? rg.endDate : '');
+  if (!s || !e) return { error: 'Field "range" needs valid startDate and endDate in YYYY-MM-DD format' };
+  if (s.getTime() > e.getTime()) return { error: 'range.startDate must be on or before range.endDate' };
+  const days = Math.round((e.getTime() - s.getTime()) / 86400000) + 1;
+  if (days > IG_PLAN_MAX_DAYS) return { error: 'range is longer than ' + IG_PLAN_MAX_DAYS + ' days' };
+  if (rg.days !== undefined && rg.days !== days) return { error: 'range.days does not match startDate and endDate' };
+  const pl = b.plan;
+  if (!igSaveIsObj(pl)) return { error: 'Field "plan" is missing' };
+  if (pl.status !== 'REAL') return { error: 'Only a plan with status REAL can be saved. This plan is ' + String(pl.status) + ' (not enough real data), so nothing was saved' };
+  const punk = igSaveUnknown(pl, IG_PLAN_SAVE_PLAN_KEYS);
+  if (punk.length) return { error: 'Unknown field(s) in plan: ' + punk.join(', ') };
+  if (!Array.isArray(pl.posts) || pl.posts.length < 1 || pl.posts.length > 10) return { error: 'plan.posts must be an array of 1 to 10 posts' };
+  if (pl.posts_count !== undefined && pl.posts_count !== pl.posts.length) return { error: 'plan.posts_count does not match plan.posts' };
+  for (let i = 0; i < pl.posts.length; i++) {
+    const p = pl.posts[i];
+    if (!igSaveIsObj(p)) return { error: 'plan.posts[' + i + '] must be an object' };
+    const kunk = igSaveUnknown(p, IG_PLAN_SAVE_POST_KEYS);
+    if (kunk.length) return { error: 'Unknown field(s) in plan.posts[' + i + ']: ' + kunk.join(', ') };
+    if (!Number.isInteger(p.order)) return { error: 'plan.posts[' + i + '].order must be an integer' };
+    for (const f of IG_PLAN_SAVE_POST_FIELDS) {
+      const x = p[f];
+      if (!igSaveIsObj(x) || (x.status !== 'REAL' && x.status !== 'UNAVAILABLE')) return { error: 'plan.posts[' + i + '].' + f + ' must be an object with status REAL or UNAVAILABLE' };
+      if (x.status === 'UNAVAILABLE' && (typeof x.reason !== 'string' || !x.reason)) return { error: 'plan.posts[' + i + '].' + f + ' is UNAVAILABLE but has no reason' };
+      if (x.status === 'REAL' && (x.value === null || x.value === undefined)) return { error: 'plan.posts[' + i + '].' + f + ' is REAL but has no value' };
+    }
+    if (p.day.date !== undefined && !ytParseDate(String(p.day.date))) return { error: 'plan.posts[' + i + '].day.date is not a valid date' };
+  }
+  if (b.inputs !== undefined) {
+    if (!igSaveIsObj(b.inputs)) return { error: 'Field "inputs" must be an object' };
+    const iunk = igSaveUnknown(b.inputs, IG_PLAN_SAVE_INPUT_KEYS);
+    if (iunk.length) return { error: 'Unknown field(s) in inputs: ' + iunk.join(', ') };
+  }
+  if (b.source !== undefined && (typeof b.source !== 'string' || b.source.length > 300)) return { error: 'Field "source" must be a string' };
+  if (b.instagram_id !== undefined && typeof b.instagram_id !== 'string' && typeof b.instagram_id !== 'number') return { error: 'Field "instagram_id" must be a string or a number' };
+  let clean;
+  try { clean = JSON.parse(JSON.stringify(b)); } catch (err) { return { error: 'Body cannot be serialised as JSON' }; }
+  if (JSON.stringify(clean).length > IG_PLAN_SAVE_MAX_BYTES) return { error: 'Body is too large (maximum ' + IG_PLAN_SAVE_MAX_BYTES + ' characters)' };
+  // best_* are copied from the real posting history of this same body; NULL when it is not there (nothing is computed or guessed)
+  const ph = clean.inputs && clean.inputs.posting_history;
+  const h0 = ph && Array.isArray(ph.hours) ? ph.hours[0] : null, d0 = ph && Array.isArray(ph.weekdays) ? ph.weekdays[0] : null, t0 = ph && Array.isArray(ph.formats) ? ph.formats[0] : null;
+  const meta = {
+    generated_at: new Date(clean.generated_at).toISOString(),
+    range_start: rg.startDate, range_end: rg.endDate,
+    best_hour: (h0 && Number.isInteger(h0.hour) && h0.hour >= 0 && h0.hour <= 23) ? h0.hour : null,
+    best_day: (d0 && typeof d0.weekday === 'string' && IG_WEEKDAYS.includes(d0.weekday)) ? d0.weekday : null,
+    best_type: (t0 && typeof t0.media_type === 'string' && t0.media_type.length > 0 && t0.media_type.length <= 40) ? t0.media_type : null
+  };
+  return { clean: clean, meta: meta };
+}
+
+// A database error never contains the connection string, but it is redacted anyway; the reason is returned in full (max 300 characters).
+function igPlanDbReason(e){
+  const m = String((e && e.message) || e || 'unknown error').replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted]').slice(0, 300);
+  return 'Postgres is unavailable: ' + m + ' - the plan was NOT saved. Your session is kept - retry later';
+}
+
+// 401 NEEDS_RECONNECT when Instagram is not connected; 503 (not 401) when the session check itself cannot reach the database. Nothing is deleted.
+async function requireInstagramForPlanSave(req, res, next){
+  try {
+    if (!(await isValidInstagramSession(req))) return res.status(401).json({ ok: false, status: 'NEEDS_RECONNECT', reason: 'Instagram is not connected. Log in to Instagram again - nothing was saved and no session was deleted', code: 'unauthorized_instagram' });
+    return next();
+  } catch (e) { return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'storage_degraded', reason: 'Session check failed because the database is unavailable. Your session is kept - retry later. Nothing was saved' }); }
+}
+
+async function handleInstagramContentPlanSave(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const v = igPlanValidateSaveBody(req.body);
+    if (v.error) return res.status(400).json({ ok: false, status: 'BAD_REQUEST', error: v.error, saved: false });
+    if (!pgPool) return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'database_unavailable', reason: 'Postgres is not configured (DATABASE_URL is not set) - the plan was NOT saved. Your session is kept', saved: false });
+    const m = v.meta;
+    try {
+      await igPlanEnsureTable();
+      const ins = await pgPool.query(
+        `INSERT INTO instagram_content_plans (generated_at, range_start, range_end, best_hour, best_day, best_type, plan_json)
+         VALUES ($1::timestamptz, $2::date, $3::date, $4, $5, $6, $7::jsonb)
+         ON CONFLICT (generated_at, range_start, range_end) DO NOTHING
+         RETURNING id, generated_at`,
+        [m.generated_at, m.range_start, m.range_end, m.best_hour, m.best_day, m.best_type, JSON.stringify(v.clean)]);
+      let row = ins.rows && ins.rows[0], already = false;
+      if (!row) { // the same plan was saved before: return the existing row instead of a duplicate
+        const ex = await pgPool.query(`SELECT id, generated_at FROM instagram_content_plans WHERE generated_at = $1::timestamptz AND range_start = $2::date AND range_end = $3::date`, [m.generated_at, m.range_start, m.range_end]);
+        row = ex.rows && ex.rows[0]; already = true;
+      }
+      if (!row) throw new Error('the database did not return the saved row');
+      return res.json({ ok: true, status: 'SAVED', saved: true, already_saved: already, id: Number(row.id), generated_at: new Date(row.generated_at).toISOString(),
+        range: { startDate: m.range_start, endDate: m.range_end }, best_hour: m.best_hour, best_day: m.best_day, best_type: m.best_type, table: 'instagram_content_plans' });
+    } catch (e) {
+      console.log('[IG-PLAN-SAVE] database error (no secrets):', igPlanDbReason(e));
+      return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'database_unavailable', reason: igPlanDbReason(e), pg_code: (e && e.code) ? String(e.code) : undefined, saved: false });
+    }
+  } catch (e) {
+    console.log('[IG-PLAN-SAVE] unexpected error:', e && e.message);
+    return res.status(503).json({ ok: false, status: 'UNAVAILABLE', code: 'upstream_unavailable', reason: 'The plan could not be saved right now - it was NOT saved. Your session is kept - retry later', saved: false });
+  }
+}
+// Invalid JSON / body too large are detected by express.json() before the route: answer 400 with the reason (nothing is saved).
+function igPlanSaveBodyError(err, req, res, next){
+  if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) return res.status(400).json({ ok: false, status: 'BAD_REQUEST', saved: false, error: err.type === 'entity.too.large' ? 'Body is too large (maximum 100 KB)' : 'Body is not valid JSON' });
+  return next(err);
+}
+app.post('/api/instagram/content-plan/save', requireInstagramForPlanSave, requireCSRF, handleInstagramContentPlanSave);
+app.use('/api/instagram/content-plan/save', igPlanSaveBodyError);
+
 // ===== V23 INTELLIGENCE - Real data only, NEVER fake numbers =====
 // Helper: safe number
 function v23Num(v, def=0){ const n = Number(v); return Number.isFinite(n) ? n : def; }
@@ -1648,5 +1804,5 @@ const PORT = process.env.PORT || 3000;
   await validateBootConfig();
   await loadTokenOnBoot();
   await loadYouTubeTokenOnBoot();
-  app.listen(PORT, () => { console.log(`Backend V29 Instagram Content Plan running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
+  app.listen(PORT, () => { console.log(`Backend V30 Instagram Content Plan Save running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
 })();
