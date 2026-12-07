@@ -1,4 +1,6 @@
-// Youssef Elabyad - Social Media Intelligence Platform - Backend V30 (Content Plan Save) = V29 (Content Plan) + POST /api/instagram/content-plan/save (Postgres)
+// Youssef Elabyad - Social Media Intelligence Platform - Backend V31 (Competitor Tracking) = V30 (Content Plan Save) + competitors endpoints (Postgres)
+// V31 ADDS ONLY: POST /api/competitors/add, GET /api/competitors/list, DELETE /api/competitors/:id, POST /api/competitors/:id/refresh. All V30 and earlier code below is unchanged.
+// Previous: V30 (Content Plan Save) = V29 (Content Plan) + POST /api/instagram/content-plan/save (Postgres)
 // V30 ADDS ONLY: POST /api/instagram/content-plan/save. All V29 / V28 / V27 / V26 / V23 code below is unchanged.
 // Previous: V29 (Content Plan) = V28 (Impressions Fix) + Instagram Content Plan built only from real data
 // V29 ADDS ONLY: GET /api/instagram/content-plan and /api/instagram/content-plan/report. All V28 / V27 / V26 / V23 code below is unchanged.
@@ -405,7 +407,7 @@ async function fbFetch(path) {
   if (data.error) throw new Error(data.error.message);
   return data;
 }
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V30', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V30 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights + instagram-content-plan + instagram-content-plan-save (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 'V31', status: 'online', db: pgPool ? 'Postgres' : 'Memory (dev only)', db_configured: !!pgPool, encryption_configured: !!getEncryptionKey(), intelligence: 'V31 - overview/content/audience/retention/trends/competitor/strategy/planner/growth + youtube-analytics + instagram-insights + instagram-content-plan + instagram-content-plan-save + competitors (real data only, unavailable when API does not provide it)', tiktok_connected: !!TIKTOK_STORE.access_token, youtube_connected: !!YOUTUBE_STORE.access_token, instagram_configured: !!TOKEN, timestamp: new Date().toISOString() }));
 app.get('/api/me', requireInstagram, async (req, res) => {
   try { const data = await fbFetch(`/me/accounts?fields=id,name,instagram_business_account{id,username}`); res.json(data); }
   catch (e) { res.status(500).json({ error: e.message }); }
@@ -1654,6 +1656,264 @@ function igPlanSaveBodyError(err, req, res, next){
 app.post('/api/instagram/content-plan/save', requireInstagramForPlanSave, requireCSRF, handleInstagramContentPlanSave);
 app.use('/api/instagram/content-plan/save', igPlanSaveBodyError);
 
+// ===== V31 COMPETITOR TRACKING (Postgres, REAL public data only) =====
+// Endpoints (a valid dashboard session is required: Instagram, YouTube or TikTok; POST / DELETE also need the CSRF header like every other write):
+//   POST   /api/competitors/add             { handle, platform }  max 3 competitors in total
+//   GET    /api/competitors/list            competitors + their latest snapshot (null when none: nothing is invented)
+//   DELETE /api/competitors/:id             deletes the competitor and (ON DELETE CASCADE) its snapshots
+//   POST   /api/competitors/:id/refresh     fetches fresh PUBLIC data and stores one snapshot
+// YouTube: Data API v3 channels.list (forHandle or id) with the existing read-only OAuth token (youtube.readonly).
+// Instagram: Graph API business_discovery, only if the existing token allows it; otherwise an UNAVAILABLE snapshot "Business Discovery not available".
+// RULES: never scrape, never guess, never store 0 as a guess (a number is an integer returned by the API, otherwise NULL).
+//   A temporary upstream error (5xx, rate limit, network) answers 503 and stores NO snapshot; a missing connection answers 401 and stores NO snapshot.
+//   No error ever deletes a session or changes the connected state. Every error is JSON: { ok:false, error, reason }.
+const COMPETITORS_MAX = 3;
+const COMPETITOR_PLATFORMS = ['youtube', 'instagram'];
+const COMP_INT_MAX = 2147483647;
+let competitorsTablesPromise = null;
+
+// Creates both tables on first use (CREATE TABLE IF NOT EXISTS). A failure is not remembered, so the next request retries.
+function competitorsEnsureTables(){
+  if (!competitorsTablesPromise) {
+    competitorsTablesPromise = (async () => {
+      await pgPool.query(`CREATE TABLE IF NOT EXISTS competitors (
+        id SERIAL PRIMARY KEY,
+        handle TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('youtube','instagram')),
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE (handle, platform)
+      )`);
+      await pgPool.query(`CREATE TABLE IF NOT EXISTS competitor_snapshots (
+        id SERIAL PRIMARY KEY,
+        competitor_id INTEGER REFERENCES competitors(id) ON DELETE CASCADE,
+        followers_count INTEGER NULL,
+        media_count INTEGER NULL,
+        source TEXT,
+        status TEXT CHECK (status IN ('REAL','UNAVAILABLE')),
+        reason TEXT NULL,
+        fetched_at TIMESTAMPTZ DEFAULT NOW()
+      )`);
+      await pgPool.query(`CREATE INDEX IF NOT EXISTS idx_competitor_snapshots_latest ON competitor_snapshots (competitor_id, fetched_at DESC, id DESC)`);
+    })().catch((e) => { competitorsTablesPromise = null; throw e; });
+  }
+  return competitorsTablesPromise;
+}
+
+const compFail = (res, code, error, reason, extra) => res.status(code).json(Object.assign({ ok: false, error: error, reason: reason }, extra || {}));
+function compDbFail(res, e, action){
+  const m = String((e && e.message) || e || 'unknown error').replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[redacted]').slice(0, 300);
+  console.log('[COMPETITORS] database error (no secrets):', m);
+  return compFail(res, 503, 'database_unavailable', 'Postgres is unavailable: ' + m + ' - ' + action + '. Your session is kept - retry later', e && e.code ? { pg_code: String(e.code) } : undefined);
+}
+// An integer returned by the API, or NULL. Never 0 as a guess.
+function compInt(v){
+  const n = (typeof v === 'string' && /^\d+$/.test(v)) ? Number(v) : v;
+  return (typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= COMP_INT_MAX) ? n : null;
+}
+// trim, remove the leading @, lowercase. A YouTube channel id (UC + 22 characters) is case-sensitive, so it keeps its case.
+function compNormalizeHandle(raw){
+  if (typeof raw !== 'string') return '';
+  const h = raw.trim().replace(/^@+/, '').trim();
+  return /^UC[0-9A-Za-z_-]{22}$/.test(h) ? h : h.toLowerCase();
+}
+function compHandleError(handle, platform){
+  if (!handle) return 'handle is required (letters, digits, dot, underscore or hyphen, without @)';
+  if (platform === 'instagram' && !/^[a-z0-9._]{1,30}$/.test(handle)) return 'Instagram handle must be 1 to 30 characters: letters, digits, dot or underscore';
+  if (platform === 'youtube' && !(/^UC[0-9A-Za-z_-]{22}$/.test(handle) || /^[\p{L}\p{N}._-]{3,30}$/u.test(handle))) return 'YouTube handle must be 3 to 30 characters (letters, digits, dot, underscore, hyphen) or a channel id starting with UC';
+  return null;
+}
+const compIdOf = (req) => { const s = String(req.params.id || ''); const n = /^\d{1,10}$/.test(s) ? Number(s) : NaN; return (Number.isInteger(n) && n >= 1 && n <= COMP_INT_MAX) ? n : null; };
+
+// The existing CSRF check (requireCSRF, unchanged) answers { error, code }. Competitor routes must answer { ok:false, error, reason }, so its answer is converted here.
+function requireCSRFForCompetitors(req, res, next){
+  let blocked = false;
+  const proxy = { status(c) { this._c = c; return this; }, json(b) { blocked = true; return compFail(res, this._c || 403, 'csrf_blocked', String((b && b.error) || 'CSRF check failed') + ' - nothing was changed', { code: b && b.code }); } };
+  requireCSRF(req, proxy, function () { if (!blocked) next(); });
+}
+
+// Any valid dashboard session (Instagram, YouTube or TikTok). 401 = no session; 503 = the session store is unavailable (nothing is deleted).
+async function requireDashboardSessionForCompetitors(req, res, next){
+  try {
+    const ok = (await isValidInstagramSession(req)) || (await isValidYouTubeSession(req)) || (await isValidSession(req));
+    if (!ok) return compFail(res, 401, 'unauthorized', 'No dashboard session. Log in to Instagram, YouTube or TikTok first - nothing was changed', { code: 'unauthorized' });
+    return next();
+  } catch (e) { return compFail(res, 503, 'storage_degraded', 'Session check failed because the database is unavailable. Your session is kept - retry later. Nothing was changed'); }
+}
+
+// ----- YouTube Data API v3 (read-only): structured errors, kind = reconnect | transient | unsupported -----
+function compErrObj(kind, message){ const e = new Error(message); e.kind = kind; return e; }
+async function compYtGet(path){
+  let token;
+  try { token = await getValidYouTubeToken(); }
+  catch (e) {
+    const m = String((e && e.message) || e);
+    if (/invalid_grant|revoked|No refresh token|Not connected/i.test(m)) throw compErrObj('reconnect', 'YouTube is not connected or its token is no longer valid - connect YouTube again');
+    throw compErrObj('transient', 'YouTube token refresh failed temporarily');
+  }
+  let last = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ac = new AbortController(); const timer = setTimeout(() => ac.abort(), 15000);
+    let r;
+    try { r = await fetch('https://www.googleapis.com/youtube/v3/' + path, { headers: { Authorization: 'Bearer ' + token }, signal: ac.signal }); }
+    catch (e) { clearTimeout(timer); last = compErrObj('transient', 'Network error calling the YouTube Data API'); if (attempt < 2) { await sleep(Math.min(1000 * Math.pow(2, attempt), 4000)); continue; } throw last; }
+    clearTimeout(timer);
+    let body = null; try { body = await r.json(); } catch (e) { body = null; }
+    if (r.ok) return body || {};
+    const g = (body && body.error) || {}; const msg = String(g.message || ('HTTP ' + r.status)).slice(0, 300); const why = JSON.stringify(g.errors || []);
+    if (r.status === 401) throw compErrObj('reconnect', 'YouTube token is no longer valid - connect YouTube again');
+    if (r.status === 429 || r.status >= 500 || (r.status === 403 && /quotaExceeded|rateLimitExceeded|dailyLimitExceeded|userRateLimitExceeded/i.test(why))) {
+      last = compErrObj('transient', r.status === 403 ? 'YouTube Data API quota exceeded' : 'YouTube Data API temporary error'); if (attempt < 2 && r.status !== 403) { await sleep(Math.min(1000 * Math.pow(2, attempt), 4000)); continue; } throw last;
+    }
+    throw compErrObj('unsupported', msg);
+  }
+  throw last || compErrObj('transient', 'YouTube Data API failed');
+}
+async function compYouTubeLookup(handle){
+  if (!YOUTUBE_STORE.access_token) throw compErrObj('reconnect', 'YouTube is not connected - connect YouTube first');
+  const isId = /^UC[0-9A-Za-z_-]{22}$/.test(handle);
+  const source = 'YouTube Data API v3 channels.list';
+  let d;
+  try { d = await compYtGet('channels?part=snippet,statistics&' + (isId ? 'id=' + encodeURIComponent(handle) : 'forHandle=' + encodeURIComponent('@' + handle))); }
+  catch (e) {
+    // the API refused this lookup (for example an invalid handle): an UNAVAILABLE snapshot with the API's own reason, never a guess
+    if (e.kind === 'unsupported') return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: ('YouTube Data API did not return this channel: ' + e.message).slice(0, 400) };
+    throw e;
+  }
+  const it = (d.items || [])[0];
+  if (!it) return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: 'YouTube channel not found for this handle' };
+  const st = it.statistics || {}; const hidden = st.hiddenSubscriberCount === true;
+  const followers = hidden ? null : compInt(st.subscriberCount), media = compInt(st.videoCount);
+  let reason = null;
+  if (hidden) reason = 'The channel owner hides the subscriber count';
+  else if (followers === null) reason = 'YouTube did not return a subscriber count';
+  return { status: 'REAL', followers_count: followers, media_count: media, source: source, reason: reason };
+}
+
+// ----- Instagram Business Discovery (public Business / Creator accounts, only if the token has the capability) -----
+async function compInstagramLookup(handle){
+  const source = 'Instagram Graph API business_discovery';
+  if (!TOKEN) throw compErrObj('reconnect', 'Instagram access token is not configured on the server');
+  let d;
+  try { d = await igGraph(`/${IG_ID}?fields=${encodeURIComponent('business_discovery.username(' + handle + '){followers_count,media_count}')}`); }
+  catch (e) {
+    if (e.kind === 'transient') throw e;
+    if (e.kind === 'reconnect') {
+      if (e.code === 190 || e.http === 401) throw e; // invalid token -> reconnect, no snapshot
+      return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: 'Business Discovery not available' }; // permission / capability missing
+    }
+    const msg = String(e.message || '');
+    if (/nonexisting field|capability|permission|not (available|supported|allowed)|feature/i.test(msg)) return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: 'Business Discovery not available' };
+    if (/invalid user|does not exist|not found|cannot find|unable to find|username/i.test(msg)) return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: 'Business Discovery returned no data for this handle (the account does not exist or is not a Business / Creator account)' };
+    return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: ('Business Discovery not available: ' + msg).slice(0, 400) };
+  }
+  const bd = d && d.business_discovery;
+  const followers = bd ? compInt(bd.followers_count) : null, media = bd ? compInt(bd.media_count) : null;
+  if (!bd || (followers === null && media === null)) return { status: 'UNAVAILABLE', followers_count: null, media_count: null, source: source, reason: 'Business Discovery returned no data for this handle (the account does not exist or is not a Business / Creator account)' };
+  return { status: 'REAL', followers_count: followers, media_count: media, source: source, reason: followers === null ? 'Instagram did not return followers_count' : null };
+}
+
+// ----- handlers -----
+async function handleCompetitorAdd(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const b = req.body;
+    if (b === null || typeof b !== 'object' || Array.isArray(b)) return compFail(res, 400, 'invalid_body', 'Body must be a JSON object: { "handle": "...", "platform": "youtube" | "instagram" }');
+    const platform = typeof b.platform === 'string' ? b.platform.trim().toLowerCase() : '';
+    if (!COMPETITOR_PLATFORMS.includes(platform)) return compFail(res, 400, 'invalid_platform', "platform must be 'youtube' or 'instagram'");
+    const handle = compNormalizeHandle(b.handle);
+    const he = compHandleError(handle, platform);
+    if (he) return compFail(res, 400, 'invalid_handle', he);
+    if (!pgPool) return compFail(res, 503, 'database_unavailable', 'Postgres is not configured (DATABASE_URL is not set) - the competitor was NOT saved. Your session is kept');
+    try {
+      await competitorsEnsureTables();
+      const ex = await pgPool.query('SELECT id FROM competitors WHERE handle = $1 AND platform = $2', [handle, platform]);
+      if (ex.rows.length) return compFail(res, 409, 'already_exists', 'This competitor is already tracked', { competitor_id: ex.rows[0].id });
+      const cnt = await pgPool.query('SELECT COUNT(*)::int AS n FROM competitors');
+      if (cnt.rows[0].n >= COMPETITORS_MAX) return compFail(res, 400, 'max_competitors_reached', 'A maximum of ' + COMPETITORS_MAX + ' competitors can be tracked. Delete one first', { max: COMPETITORS_MAX });
+      // the count is checked again inside the INSERT, so two simultaneous requests cannot exceed the maximum
+      const ins = await pgPool.query(`INSERT INTO competitors (handle, platform) SELECT $1::text, $2::text WHERE (SELECT COUNT(*) FROM competitors) < $3::int ON CONFLICT (handle, platform) DO NOTHING RETURNING id, handle, platform, created_at`, [handle, platform, COMPETITORS_MAX]);
+      if (!ins.rows.length) {
+        const again = await pgPool.query('SELECT id FROM competitors WHERE handle = $1 AND platform = $2', [handle, platform]);
+        if (again.rows.length) return compFail(res, 409, 'already_exists', 'This competitor is already tracked', { competitor_id: again.rows[0].id });
+        return compFail(res, 400, 'max_competitors_reached', 'A maximum of ' + COMPETITORS_MAX + ' competitors can be tracked. Delete one first', { max: COMPETITORS_MAX });
+      }
+      return res.json({ ok: true, competitor: ins.rows[0] });
+    } catch (e) { return compDbFail(res, e, 'the competitor was NOT saved'); }
+  } catch (e) { console.log('[COMPETITORS] unexpected error:', e && e.message); return compFail(res, 503, 'upstream_unavailable', 'The competitor could not be added right now. Your session is kept - retry later'); }
+}
+
+async function handleCompetitorList(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    if (!pgPool) return compFail(res, 503, 'database_unavailable', 'Postgres is not configured (DATABASE_URL is not set). Your session is kept');
+    try {
+      await competitorsEnsureTables();
+      const q = await pgPool.query(`SELECT c.id, c.handle, c.platform, c.created_at,
+          s.id AS snapshot_id, s.followers_count, s.media_count, s.source, s.status, s.reason, s.fetched_at
+        FROM competitors c
+        LEFT JOIN LATERAL (SELECT * FROM competitor_snapshots WHERE competitor_id = c.id ORDER BY fetched_at DESC, id DESC LIMIT 1) s ON true
+        ORDER BY c.id`);
+      const competitors = q.rows.map(r => ({ id: r.id, handle: r.handle, platform: r.platform, created_at: r.created_at,
+        latest_snapshot: r.snapshot_id === null || r.snapshot_id === undefined ? null : { id: r.snapshot_id, followers_count: r.followers_count, media_count: r.media_count, source: r.source, status: r.status, reason: r.reason, fetched_at: r.fetched_at } }));
+      return res.json({ ok: true, count: competitors.length, max: COMPETITORS_MAX, competitors: competitors });
+    } catch (e) { return compDbFail(res, e, 'the list could not be read'); }
+  } catch (e) { console.log('[COMPETITORS] unexpected error:', e && e.message); return compFail(res, 503, 'upstream_unavailable', 'The competitors list is temporarily unavailable. Your session is kept - retry later'); }
+}
+
+async function handleCompetitorDelete(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const id = compIdOf(req);
+    if (id === null) return compFail(res, 400, 'invalid_id', 'The competitor id must be a positive integer');
+    if (!pgPool) return compFail(res, 503, 'database_unavailable', 'Postgres is not configured (DATABASE_URL is not set) - nothing was deleted. Your session is kept');
+    try {
+      await competitorsEnsureTables();
+      const d = await pgPool.query('DELETE FROM competitors WHERE id = $1 RETURNING id, handle, platform', [id]); // snapshots are removed by ON DELETE CASCADE
+      if (!d.rows.length) return compFail(res, 404, 'not_found', 'No competitor with this id');
+      return res.json({ ok: true, deleted: d.rows[0] });
+    } catch (e) { return compDbFail(res, e, 'nothing was deleted'); }
+  } catch (e) { console.log('[COMPETITORS] unexpected error:', e && e.message); return compFail(res, 503, 'upstream_unavailable', 'The competitor could not be deleted right now. Your session is kept - retry later'); }
+}
+
+async function handleCompetitorRefresh(req, res){
+  res.set('Cache-Control', 'no-store');
+  try {
+    const id = compIdOf(req);
+    if (id === null) return compFail(res, 400, 'invalid_id', 'The competitor id must be a positive integer');
+    if (!pgPool) return compFail(res, 503, 'database_unavailable', 'Postgres is not configured (DATABASE_URL is not set) - no snapshot was saved. Your session is kept');
+    let comp;
+    try {
+      await competitorsEnsureTables();
+      const q = await pgPool.query('SELECT id, handle, platform, created_at FROM competitors WHERE id = $1', [id]);
+      comp = q.rows[0];
+    } catch (e) { return compDbFail(res, e, 'no snapshot was saved'); }
+    if (!comp) return compFail(res, 404, 'not_found', 'No competitor with this id');
+    let snap;
+    try { snap = comp.platform === 'youtube' ? await compYouTubeLookup(comp.handle) : await compInstagramLookup(comp.handle); }
+    catch (e) {
+      if (e.kind === 'reconnect') return compFail(res, 401, 'needs_reconnect', e.message + ' - no snapshot was saved and no session was deleted', { platform: comp.platform });
+      if (e.kind === 'transient') return compFail(res, 503, 'upstream_unavailable', (e.message || 'Temporary upstream error') + ' - no snapshot was saved. Your session is kept - retry later', { platform: comp.platform });
+      throw e;
+    }
+    try {
+      const ins = await pgPool.query(`INSERT INTO competitor_snapshots (competitor_id, followers_count, media_count, source, status, reason)
+        VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, competitor_id, followers_count, media_count, source, status, reason, fetched_at`,
+        [comp.id, snap.followers_count, snap.media_count, snap.source, snap.status, snap.reason]);
+      return res.json({ ok: true, competitor: comp, snapshot: ins.rows[0] });
+    } catch (e) { return compDbFail(res, e, 'the snapshot was NOT saved'); }
+  } catch (e) { console.log('[COMPETITORS] unexpected error:', e && e.message); return compFail(res, 503, 'upstream_unavailable', 'The competitor could not be refreshed right now. Your session is kept - retry later'); }
+}
+
+app.post('/api/competitors/add', requireDashboardSessionForCompetitors, requireCSRFForCompetitors, handleCompetitorAdd);
+app.get('/api/competitors/list', requireDashboardSessionForCompetitors, handleCompetitorList);
+app.delete('/api/competitors/:id', requireDashboardSessionForCompetitors, requireCSRFForCompetitors, handleCompetitorDelete);
+app.post('/api/competitors/:id/refresh', requireDashboardSessionForCompetitors, requireCSRFForCompetitors, handleCompetitorRefresh);
+// invalid JSON / body too large are detected by express.json() before the routes: answer JSON { error, reason } (nothing is changed)
+app.use('/api/competitors', (err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || err.type === 'entity.too.large')) return compFail(res, 400, 'invalid_body', err.type === 'entity.too.large' ? 'Body is too large (maximum 100 KB)' : 'Body is not valid JSON');
+  return next(err);
+});
+
 // ===== V23 INTELLIGENCE - Real data only, NEVER fake numbers =====
 // Helper: safe number
 function v23Num(v, def=0){ const n = Number(v); return Number.isFinite(n) ? n : def; }
@@ -1804,5 +2064,5 @@ const PORT = process.env.PORT || 3000;
   await validateBootConfig();
   await loadTokenOnBoot();
   await loadYouTubeTokenOnBoot();
-  app.listen(PORT, () => { console.log(`Backend V30 Instagram Content Plan Save running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
+  app.listen(PORT, () => { console.log(`Backend V31 Competitor Tracking running on ${PORT} | DB: ${pgPool ? 'Postgres (mandatory)' : 'Memory fallback (local-dev only)'} | CORS: ${ALLOWED_ORIGINS.join(', ')} | Session Auth: TikTok=yusef_session, Instagram=ig_session, YouTube=yt_session (separate)`); });
 })();
